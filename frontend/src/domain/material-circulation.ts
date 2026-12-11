@@ -12,7 +12,11 @@ export type Packet = {
   counterparty: string
   sections: Section[]
 }
-export type Review = { packet: Packet; state: '待审阅' | '已签发' | '已退回'; reason: string }
+export type Review = {
+  packet: Packet
+  state: '待审阅' | '已签发' | '已退回' | '等待补发件'
+  reason: string
+}
 export type Copy = {
   reference: string
   documentId: string
@@ -240,6 +244,16 @@ export function saveReturnedEdit(docket: Docket, edit: ReturnedEdit) {
   if (!same) docket.replies.push({ edit, nextReference: null })
 }
 
+export function holdForReplacement(docket: Docket, key: string, reason: string): string {
+  const review = docket.reviews.find(item => packetKey(item.packet) === key)
+  if (!review) throw new Error('这份材料还没有登记')
+  if (review.state === '等待补发件') throw new Error('这份材料已在等待补发件的当班核对')
+  if (review.state !== '已签发' && review.state !== '已退回') throw new Error('只有已签发或已退回的材料可以等待补发件核对')
+  review.reason = text(reason, '等待原因', 1000)
+  review.state = '等待补发件'
+  return key
+}
+
 export function createRevisedPacket(docket: Docket, edit: ReturnedEdit, version: string): string {
   const candidate = docket.replies.find(item => item.edit.reference === edit.reference &&
     item.edit.sectionId === edit.sectionId && item.edit.replacement === edit.replacement)
@@ -247,10 +261,17 @@ export function createRevisedPacket(docket: Docket, edit: ReturnedEdit, version:
   if (candidate.nextReference) return candidate.nextReference
   const original = docket.reviews.find(item => packetKey(item.packet) === edit.reference)
   if (!original || original.state !== '已签发') throw new Error('签发原件无法找到')
+  const target = original.packet.sections.find(section => section.id === edit.sectionId)
+  if (!target) throw new Error('签发原件里没有这个段落')
+  if (target.scope !== '对方可阅') throw new Error('只能对获准交付的段落开审，内部说明不随件流转')
+  const opened = docket.replies.find(item => item.edit.reference === edit.reference && item.nextReference)
+  if (opened) throw new Error(`原来件已用于开审（后续版本 ${opened.nextReference}），不能再为另一份回传另开一个审阅`)
   const packet: Packet = {
-    ...original.packet,
+    documentId: original.packet.documentId,
     revision: editionId(version, '后续材料版本'),
-    sections: original.packet.sections.map(section => section.id === edit.sectionId && section.scope === '对方可阅'
+    counterparty: original.packet.counterparty,
+    // 新件只带原签发件里获准交付的段落：旧内部说明、旧回执都不随件过去。
+    sections: counterpartySections(original.packet).map(section => section.id === edit.sectionId
       ? { ...section, text: edit.replacement }
       : section),
   }

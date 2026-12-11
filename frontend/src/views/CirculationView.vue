@@ -17,7 +17,7 @@
     <section class="desk-panel" aria-labelledby="review-title">
       <h3 id="review-title">审阅记录</h3>
       <label v-if="docket.reviews.length" class="desk-field">合同与版本
-        <select v-model="reviewKey" @change="reason = ''">
+        <select v-model="reviewKey" @change="switchReview">
           <option value="">请选择材料</option>
           <option v-for="review in docket.reviews" :key="packetKey(review.packet)" :value="packetKey(review.packet)">
             {{ packetKey(review.packet) }} · {{ review.state }}
@@ -43,7 +43,22 @@
           <label class="desk-field">退回原因 <input v-model="reason" maxlength="1000" /></label>
           <button class="btn" type="button" @click="returnCurrent">退回材料</button>
         </template>
-        <p v-else-if="current.reason">退回原因 {{ current.reason }}</p>
+        <template v-else-if="current.state === '等待补发件'">
+          <p class="desk-feedback">等待补发件的当班核对：{{ current.reason }}</p>
+          <p>这份材料只保留自身办理事实；取得补发件新的有效回传后才能就本次期限开审。</p>
+          <button class="btn primary" type="button" @click="registerReplacement">登记补发件</button>
+          <label class="desk-field">补发件 JSON
+            <textarea v-model="replacementInput" rows="4" spellcheck="false" />
+          </label>
+          <label class="desk-field">补发原因 <input v-model="replacementReason" maxlength="1000" /></label>
+          <button class="btn" type="button" @click="holdCurrent">更新当班核对原因</button>
+        </template>
+        <template v-else-if="current.state === '已签发'">
+          <label class="desk-field">等待原因 <input v-model="replacementReason" maxlength="1000" /></label>
+          <button class="btn" type="button" @click="holdCurrent">标为等待补发件当班核对</button>
+          <button class="btn" type="button" @click="retryCurrent">重新打开原有后续审阅</button>
+        </template>
+        <p v-if="current.state === '已退回' && current.reason">退回原因 {{ current.reason }}</p>
       </template>
     </section>
 
@@ -94,12 +109,13 @@
     </section>
     <section v-if="delivery" class="desk-panel" aria-labelledby="reply-title">
       <h3 id="reply-title">办理修订回传</h3>
+      <p>选择回传文件后核对是否与选中的签发件一致；创建后续材料前会再确认段落来自获准交付段。</p>
       <label>选择修订回传文件 <input type="file" accept="application/json,.json" @change="readReplyFile" /></label>
       <p v-if="!replies.length">此签发件没有登记回传。</p>
       <ul v-else class="reply-list">
         <li v-for="reply in replies" :key="JSON.stringify(reply.edit)">
           <p>{{ reply.edit.sectionId }} · {{ reply.edit.replacement }}</p>
-          <button v-if="reply.nextReference" class="btn" type="button" @click="reviewKey = reply.nextReference || ''">打开后续材料</button>
+          <button v-if="reply.nextReference" class="btn" type="button" @click="openNext(reply.nextReference)">打开后续材料</button>
           <form v-else @submit.prevent="revise(reply.edit, $event)">
             <label>后续版本 <input name="version" required maxlength="48" /></label>
             <button class="btn" type="submit">创建后续材料</button>
@@ -116,9 +132,9 @@ import { useRoute } from 'vue-router'
 import { listRows } from '@/data/local-store'
 import ContractSections from '@/components/ContractSections.vue'
 import {
-  acknowledge, archiveCopy, counterpartySections, createRevisedPacket, downloadCopy, downloadDispatch, issue, loadDocket,
-  packetKey, readPacket, recordReceipt, register, registerDispatch, returnForChange, samplePacket, saveReturnedEdit, updateDocket,
-  verifyReceipt, verifyReturnedEdit,
+  acknowledge, archiveCopy, counterpartySections, createRevisedPacket, downloadCopy, downloadDispatch, holdForReplacement, issue,
+  loadDocket, packetKey, readPacket, recordReceipt, register, registerDispatch, returnForChange, samplePacket, saveReturnedEdit,
+  updateDocket, verifyReceipt, verifyReturnedEdit,
 } from '@/domain/material-circulation'
 import type { Docket, ReturnedEdit } from '@/domain/material-circulation'
 
@@ -131,6 +147,8 @@ const reviewKey = ref('')
 const deliveryKey = ref('')
 const dispatchId = ref('')
 const dispatchReferences = ref<string[]>([])
+const replacementInput = ref('')
+const replacementReason = ref('')
 const current = computed(() => docket.value.reviews.find(review => packetKey(review.packet) === reviewKey.value))
 const visibleSections = computed(() => current.value ? counterpartySections(current.value.packet) : [])
 const delivery = computed(() => docket.value.deliveries.find(item => item.copy.reference === deliveryKey.value))
@@ -143,6 +161,12 @@ function refresh() {
   } catch {
     message.value = '本地材料记录无法读取，请保留原记录以备核查。'
   }
+}
+
+function switchReview() {
+  reason.value = ''
+  replacementReason.value = ''
+  replacementInput.value = ''
 }
 
 function prepareSource() {
@@ -208,7 +232,7 @@ function receive() {
     key = packetKey(packet)
   }, '材料已登记。')) {
     reviewKey.value = key
-    reason.value = ''
+    switchReview()
     input.value = ''
   }
 }
@@ -220,7 +244,34 @@ function issueCurrent() {
 }
 
 function returnCurrent() {
-  if (change(data => returnForChange(data, reviewKey.value, reason.value), '材料已退回。')) reason.value = ''
+  if (change(data => returnForChange(data, reviewKey.value, reason.value), '材料已退回。')) switchReview()
+}
+
+function holdCurrent() {
+  const key = reviewKey.value
+  if (change(data => holdForReplacement(data, key, replacementReason.value), '已标为等待补发件的当班核对。')) {
+    replacementReason.value = ''
+  }
+}
+
+function retryCurrent() {
+  message.value = '原记录仍在本地台账，可重新打开办理。'
+  deliveryKey.value = reviewKey.value
+}
+
+function registerReplacement() {
+  const held = reviewKey.value
+  let key = ''
+  if (change(data => {
+    const packet = readPacket(replacementInput.value)
+    register(data, packet)
+    key = packetKey(packet)
+    const review = data.reviews.find(item => packetKey(item.packet) === held)
+    if (review?.state === '等待补发件') review.reason = `已取得补发件 ${key}，待新件的有效回传后再就本次期限开审`
+  }, '补发件已单独登记，等待审阅。旧来件只保留自身办理事实。')) {
+    reviewKey.value = key
+    replacementInput.value = ''
+  }
 }
 
 async function checkReceiptFile(event: Event) {
@@ -257,13 +308,19 @@ async function readReplyFile(event: Event) {
   }
 }
 
+function openNext(key: string) {
+  reviewKey.value = key
+  switchReview()
+}
+
 function revise(edit: ReturnedEdit, event: Event) {
   const form = event.target as HTMLFormElement
   const version = String(new FormData(form).get('version') ?? '')
   let next = ''
   if (change(data => { next = createRevisedPacket(data, edit, version) }, '后续材料已登记，等待审阅。')) {
     reviewKey.value = next
-    reason.value = ''
+    deliveryKey.value = next
+    switchReview()
   }
 }
 
